@@ -8,6 +8,9 @@ import kotlin.math.*
 
 class Bubble(val box: Rect, val text: String)
 
+/** Koreksi dari pengguna: teks di area ini dibaca vertikal (kolom) atau horizontal (baris). */
+class Hint(val area: Rect, val vertical: Boolean)
+
 private class Glyph(val t: String, val r: Rect) {
     val size = max(r.width(), r.height())
 }
@@ -15,7 +18,7 @@ private class Glyph(val t: String, val r: Rect) {
 private val japanese = Regex("[\\u3040-\\u30ff\\u3400-\\u9fff]")
 private val kana = Regex("[\\u3040-\\u30ff]+")
 
-fun readBubbles(result: Text): List<Bubble> {
+fun readBubbles(result: Text, hints: List<Hint> = emptyList()): List<Bubble> {
     val all = result.textBlocks.flatMap { it.lines }.flatMap { it.elements }.flatMap { it.symbols }
         .mapNotNull { s -> s.boundingBox?.let { Glyph(s.text, it) } }
     // Furigana: kana kecil di sisi kanan huruf yang jauh lebih besar
@@ -37,6 +40,9 @@ fun readBubbles(result: Text): List<Bubble> {
 
     return groups.mapNotNull { gr ->
         val size = gr.maxOf { it.size }
+        val box = Rect(gr[0].r)
+        gr.forEach { box.union(it.r) }
+        val forced = hints.lastOrNull { Rect.intersects(it.area, box) }
         // Vertikal jika tetangga terdekat kebanyakan ada di atas/bawah
         val votes = gr.count { a ->
             val n = gr.filter { it !== a }.minByOrNull {
@@ -44,7 +50,8 @@ fun readBubbles(result: Text): List<Bubble> {
             }
             n != null && abs(n.r.centerY() - a.r.centerY()) > abs(n.r.centerX() - a.r.centerX())
         }
-        val vertical = votes * 2 >= gr.size
+        // Garis dari pengguna selalu menang atas tebakan otomatis
+        val vertical = forced?.vertical ?: (votes * 2 >= gr.size)
         // Kolom dibaca dari kanan ke kiri
         fun across(g: Glyph) = if (vertical) -g.r.centerX() else g.r.centerY()
         val lines = mutableListOf<MutableList<Glyph>>()
@@ -56,8 +63,6 @@ fun readBubbles(result: Text): List<Bubble> {
         val text = lines.joinToString("") { line ->
             line.sortedBy { if (vertical) it.r.top else it.r.left }.joinToString("") { it.t }
         }
-        val box = Rect(gr[0].r)
-        gr.forEach { box.union(it.r) }
         val reach = Rect(box).apply { inset(-size / 2, -size / 4) }
         ruby.filter { Rect.intersects(reach, it.r) }.forEach { box.union(it.r) }
         if (japanese.containsMatchIn(text)) Bubble(box, text) else null

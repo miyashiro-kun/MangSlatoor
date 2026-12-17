@@ -19,6 +19,7 @@ class Pill(
     selected: String,
     onMode: (String) -> Unit,
     onPause: () -> Boolean,
+    onLine: () -> Boolean,
     onClose: () -> Unit,
     private val onDrag: (Int, Int) -> Unit
 ) : LinearLayout(context) {
@@ -37,6 +38,10 @@ class Pill(
     private var lastX = 0f
     private var lastY = 0f
     private var dragging = false
+    private var lineButton: ImageView? = null
+
+    /** Sorot tombol garis selama mode menggaris aktif. */
+    fun setLineActive(on: Boolean) { lineButton?.background = if (on) shape(selectedBg) else null }
 
     private fun dp(v: Int) = (v * d).toInt()
     private fun shape(color: Int) = GradientDrawable().apply { setColor(color); cornerRadius = 100 * d }
@@ -76,6 +81,7 @@ class Pill(
             chips[mode] = chip(label) { mark(mode); onMode(mode) }
         }
         mark(selected)
+        lineButton = icon(R.drawable.ic_line, "Garis arah baca", 40) { setLineActive(onLine()) }
         icon(R.drawable.ic_pause, "Jeda atau lanjutkan", 40) {
             it.setImageResource(if (onPause()) R.drawable.ic_pause else R.drawable.ic_play)
         }

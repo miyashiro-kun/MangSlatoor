@@ -78,6 +78,11 @@ class MainActivity : ComponentActivity() {
                                         leadingContent = { RadioButton(mode == value, null) })
                                 }
                         }
+                        Text("Terjemahan memakai Google Translate (butuh internet). Kalau gagal, otomatis pakai model offline.",
+                            style = MaterialTheme.typography.bodyMedium)
+                        Text("Salah arah baca? Ketuk tombol pensil di pill, lalu tarik garis searah tulisan: " +
+                            "garis mendatar (\u2192) = dibaca per baris, garis menurun (\u2193) = dibaca per kolom.",
+                            style = MaterialTheme.typography.bodyMedium)
                         Text("Sudut layar: ${radius.toInt()} dp", style = MaterialTheme.typography.titleMedium)
                         Text("Geser sampai garis tepi pas dengan lengkungan layar HP.")
                         Slider(radius, {

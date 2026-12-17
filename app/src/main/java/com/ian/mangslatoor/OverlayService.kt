@@ -12,6 +12,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.view.*
 import android.widget.ImageView
+import com.google.android.gms.tasks.Task
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.nl.translate.*
 import com.google.mlkit.vision.common.InputImage
@@ -28,6 +29,10 @@ class OverlayService : Service() {
     private val thread = HandlerThread("frames")
     private lateinit var frames: Handler
     private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val net = java.util.concurrent.Executors.newFixedThreadPool(4)
+    private val cache = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 300
+    })
     private val ocr = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
     private val translators = mutableMapOf<String, Translator>()
     private lateinit var pill: Pill
@@ -41,10 +46,14 @@ class OverlayService : Service() {
     @Volatile private var busy = false
     @Volatile private var auto = true
     @Volatile private var dirty = true
+    @Volatile private var drawing = false
+    @Volatile private var generation = 0
+    private val hints = java.util.concurrent.CopyOnWriteArrayList<Hint>()
+    private var layer: StrokeLayer? = null
     private var scrolled = 0
     private var held: Image? = null
     private var previous: IntArray? = null
-    private var lastMove = 0L
+    @Volatile private var lastMove = 0L
 
     override fun onBind(i: Intent?) = null
 
@@ -75,7 +84,8 @@ class OverlayService : Service() {
         pillLp = params(-2, -2, dp(16), s.height() - dp(160), true)
         pill = Pill(host, prefs.getString("mode", "id")!!,
             onMode = { prefs.edit().putString("mode", it).apply(); clear(); dirty = true },
-            onPause = { auto = !auto; if (auto) dirty = true else clear(); auto },
+            onPause = { auto = !auto; if (auto) dirty = true else { endLine(); clear() }; auto },
+            onLine = ::toggleLine,
             onClose = { stopSelf() },
             onDrag = { dx, dy ->
                 pillLp.x = (pillLp.x + dx).coerceIn(0, maxOf(0, s.width() - pill.width))
@@ -117,10 +127,11 @@ class OverlayService : Service() {
         if (img != null) {
             held?.close()
             held = img
-            track(img, now)
+            if (!drawing) track(img, now)
         }
+        if (drawing) previous = null // layar berubah karena lapisan garis, jangan dianggap scroll
         val frame = held
-        if (auto && dirty && !busy && frame != null && now - lastMove > 350) {
+        if (auto && !drawing && dirty && !busy && frame != null && now - lastMove > 350) {
             dirty = false
             busy = true
             val plane = frame.planes[0]
@@ -128,7 +139,8 @@ class OverlayService : Service() {
             val full = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, frame.height, Bitmap.Config.ARGB_8888)
             full.copyPixelsFromBuffer(plane.buffer)
             val bmp = Bitmap.createBitmap(full, 0, 0, frame.width, frame.height)
-            ui.post { translate(bmp) }
+            val gen = generation
+            ui.post { translate(bmp, gen) }
         }
         frames.postDelayed(::tick, 33)
     }
@@ -200,7 +212,9 @@ class OverlayService : Service() {
             Rect(pillLp.x, pillLp.y, pillLp.x + pill.width, pillLp.y + pill.height)
     }
 
-    private fun translate(bmp: Bitmap) {
+    private fun translate(bmp: Bitmap, gen: Int) {
+        // Tangkapan layar ini diambil sebelum pengguna menggaris: buang, ambil ulang
+        if (gen != generation) { busy = false; dirty = true; return }
         val start = scrolled
         val prefs = getSharedPreferences("s", MODE_PRIVATE)
         val mode = prefs.getString("mode", "id")!!
@@ -210,25 +224,81 @@ class OverlayService : Service() {
                 .setTargetLanguage(if (mode == "en") TranslateLanguage.ENGLISH else TranslateLanguage.INDONESIAN)
                 .build())
         }
-        val ready = if (romaji) Tasks.forResult<Void>(null) else translator.downloadModelIfNeeded()
-        ready.onSuccessTask { ocr.process(InputImage.fromBitmap(bmp, 0)) }
+        val found = hints.toList()
+        hints.clear()
+        ocr.process(InputImage.fromBitmap(bmp, 0))
             .onSuccessTask { result ->
                 val moved = scrolled - start
-                val jobs = readBubbles(result).filter { b ->
+                val jobs = readBubbles(result, found).filter { b ->
                     val now = Rect(b.box).apply { offset(0, moved) }
                     b.box.top > 8 && !Rect.intersects(b.box, pillRect()) && !Rect.intersects(now, pillRect()) && b.box.bottom < bmp.height - 8 && patches.none {
                         Rect.intersects(now, Rect(it.lp.x, it.lp.y, it.lp.x + it.lp.width, it.lp.y + it.lp.height))
                     }
                 }.map { b ->
-                    val out = if (romaji) Tasks.call(worker) { romanize(b.text) } else translator.translate(b.text)
+                    val out: Task<String> = if (romaji) Tasks.call(worker) { romanize(b.text) } else translateText(b.text, mode, translator)
                     out.continueWith { b.box to it.result }
                 }
                 Tasks.whenAllSuccess<Pair<Rect, String>>(jobs)
             }
             .addOnSuccessListener { list ->
-                if (projection != null && auto && mode == prefs.getString("mode", "id")) list.forEach { (box, text) -> place(bmp, box, text, scrolled - start) }
+                if (projection != null && auto && gen == generation && mode == prefs.getString("mode", "id")) list.forEach { (box, text) -> place(bmp, box, text, scrolled - start) }
             }
-            .addOnCompleteListener { busy = false; if (mode != prefs.getString("mode", "id")) dirty = true }
+            .addOnCompleteListener { busy = false; if (gen != generation || mode != prefs.getString("mode", "id")) dirty = true }
+    }
+
+    /** Google Translate online lebih dulu; kalau gagal (offline/dibatasi) pakai model ML Kit di HP. */
+    private fun translateText(text: String, mode: String, translator: Translator): Task<String> {
+        val key = "$mode|$text"
+        cache[key]?.let { return Tasks.forResult(it) }
+        val target = if (mode == "en") "en" else "id"
+        return Tasks.call(net) { GoogleTranslate.translate(text, target) }
+            .continueWithTask<String> { t ->
+                val r = if (t.isSuccessful) t.result else null
+                if (!r.isNullOrBlank()) Tasks.forResult(r)
+                else translator.downloadModelIfNeeded().continueWithTask<String> { translator.translate(text) }
+            }
+            .addOnSuccessListener { cache[key] = it }
+    }
+
+    /** Mode menggaris: tarik garis searah tulisan, mendatar = baris, menurun = kolom. */
+    private fun toggleLine(): Boolean {
+        if (layer != null) { endLine(); return false }
+        if (!auto) return false
+        val v = StrokeLayer()
+        layer = v
+        drawing = true
+        wm.addView(v, params(-1, -1, 0, 0, true))
+        // Pill harus tetap di atas lapisan supaya bisa dipakai membatalkan
+        ui.post { if (layer != null) { wm.removeView(pill); wm.addView(pill, pillLp) } }
+        return true
+    }
+
+    private fun endLine() {
+        layer?.let { wm.removeView(it) }
+        layer = null
+        drawing = false
+        lastMove = SystemClock.uptimeMillis()
+        pill.setLineActive(false)
+    }
+
+    private fun onStroke(x0: Float, y0: Float, x1: Float, y1: Float, box: RectF) {
+        endLine()
+        val dx = abs(x1 - x0)
+        val dy = abs(y1 - y0)
+        if (maxOf(dx, dy) < dp(24)) return // terlalu pendek, anggap batal
+        val area = Rect(box.left.toInt(), box.top.toInt(), box.right.toInt(), box.bottom.toInt())
+            .apply { inset(-dp(16), -dp(16)) }
+        hints.add(Hint(area, dy > dx))
+        generation++
+        // Hapus terjemahan lama di bawah garis supaya teks aslinya terbaca ulang
+        patches.toList().forEach {
+            if (Rect.intersects(area, Rect(it.lp.x, it.lp.y, it.lp.x + it.lp.width, it.lp.y + it.lp.height))) {
+                wm.removeView(it.view)
+                patches.remove(it)
+            }
+        }
+        updateMasks()
+        dirty = true
     }
 
     private fun place(bmp: Bitmap, box: Rect, text: String, moved: Int) {
@@ -251,6 +321,8 @@ class OverlayService : Service() {
         val p = projection
         projection = null
         if (p != null) {
+            layer?.let { wm.removeView(it) }
+            layer = null
             clear()
             controls.forEach { wm.removeView(it) }
             display?.release()
@@ -258,8 +330,51 @@ class OverlayService : Service() {
             p.stop()
         }
         worker.shutdown()
+        net.shutdown()
         ocr.close()
         translators.values.forEach { it.close() }
+    }
+
+    private inner class StrokeLayer : View(host) {
+        private val path = Path()
+        private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.rgb(255, 193, 7)
+            strokeWidth = dp(4).toFloat()
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = dp(14).toFloat()
+            textAlign = Paint.Align.CENTER
+            setShadowLayer(6f, 0f, 0f, Color.BLACK)
+        }
+        private val box = RectF()
+        private var sx = 0f
+        private var sy = 0f
+
+        override fun onDraw(c: Canvas) {
+            c.drawColor(0x33000000)
+            c.drawText("Garis searah tulisan:  \u2192 mendatar   \u2193 menurun", width / 2f, dp(72).toFloat(), label)
+            c.drawPath(path, line)
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    path.reset()
+                    path.moveTo(e.x, e.y)
+                    sx = e.rawX; sy = e.rawY
+                    box.set(sx, sy, sx, sy)
+                }
+                MotionEvent.ACTION_MOVE -> { path.lineTo(e.x, e.y); box.union(e.rawX, e.rawY) }
+                MotionEvent.ACTION_UP -> { box.union(e.rawX, e.rawY); onStroke(sx, sy, e.rawX, e.rawY, box); return true }
+                MotionEvent.ACTION_CANCEL -> { endLine(); return true }
+            }
+            invalidate()
+            return true
+        }
     }
 
     private inner class Border : View(host) {
