@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity() {
                         }
                         Text("Terjemahan memakai Google Translate (butuh internet). Kalau gagal, otomatis pakai model offline.",
                             style = MaterialTheme.typography.bodyMedium)
-                        Text("Tombol pensil di pill = mode gambar (scroll terkunci selama aktif, garis tepi jadi oranye). " +
+                        Text("Ketuk FAB, lalu pilih tombol garis = mode gambar (scroll terkunci selama aktif, garis tepi jadi oranye). " +
                             "Garis searah tulisan: mendatar (\u2192) dibaca per baris, menurun (\u2193) dibaca per kolom. " +
                             "Lingkari atau ketuk satu terjemahan untuk memilihnya, lalu cubit dua jari atau pakai A\u2212 / A+ untuk ukuran teks.",
                             style = MaterialTheme.typography.bodyMedium)

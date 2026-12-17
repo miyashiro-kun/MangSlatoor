@@ -36,8 +36,8 @@ class OverlayService : Service() {
     })
     private val ocr = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
     private val translators = mutableMapOf<String, Translator>()
-    private lateinit var pill: Pill
-    private lateinit var pillLp: WindowManager.LayoutParams
+    private lateinit var fab: Fab
+    private lateinit var fabLp: WindowManager.LayoutParams
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
     private lateinit var reader: ImageReader
@@ -88,20 +88,21 @@ class OverlayService : Service() {
         border = Border()
         add(border, params(-1, -1, 0, 0, false))
         val prefs = getSharedPreferences("s", MODE_PRIVATE)
-        pillLp = params(-2, -2, dp(16), s.height() - dp(160), true)
-        pill = Pill(host, prefs.getString("mode", "id")!!,
+        fabLp = params(dp(Fab.WINDOW_DP), dp(Fab.WINDOW_DP), dp(16), s.height() - dp(160), true)
+        fab = Fab(host, wm, fabLp, prefs.getString("mode", "id")!!,
             onMode = { prefs.edit().putString("mode", it).apply(); clear(); dirty = true },
             onPause = { auto = !auto; if (auto) dirty = true else { exitPen(); clear() }; auto },
             onLine = ::togglePen,
             onClose = { stopSelf() },
             onDrag = { dx, dy ->
-                pillLp.x = (pillLp.x + dx).coerceIn(0, maxOf(0, s.width() - pill.width))
-                pillLp.y = (pillLp.y + dy).coerceIn(0, maxOf(0, s.height() - pill.height))
-                wm.updateViewLayout(pill, pillLp)
+                fabLp.x = (fabLp.x + dx).coerceIn(0, maxOf(0, s.width() - fabLp.width))
+                fabLp.y = (fabLp.y + dy).coerceIn(0, maxOf(0, s.height() - fabLp.height))
+                wm.updateViewLayout(fab, fabLp)
                 updateMasks()
-            })
-        add(pill, pillLp)
-        pill.post { updateMasks() }
+            },
+            onChanged = { updateMasks() })
+        add(fab, fabLp)
+        fab.post { updateMasks() }
         thread.start()
         frames = Handler(thread.looper)
         frames.post(::tick)
@@ -208,16 +209,16 @@ class OverlayService : Service() {
         updateMasks()
     }
 
-    private fun pillRect() = Rect(pillLp.x, pillLp.y, pillLp.x + pill.width, pillLp.y + pill.height)
+    private fun fabRect() = fab.screenRect()
 
     private fun updateMasks() {
-        // Balon tidak boleh menutupi pill
+        // Balon tidak boleh menutupi FAB
         patches.forEach {
             val r = Rect(it.lp.x, it.lp.y, it.lp.x + it.lp.width, it.lp.y + it.lp.height)
-            it.view.visibility = if (Rect.intersects(r, pillRect())) View.INVISIBLE else View.VISIBLE
+            it.view.visibility = if (Rect.intersects(r, fabRect())) View.INVISIBLE else View.VISIBLE
         }
         masks = patches.map { Rect(it.lp.x, it.lp.y - 80, it.lp.x + it.lp.width, it.lp.y + it.lp.height + 80) } +
-            Rect(pillLp.x, pillLp.y, pillLp.x + pill.width, pillLp.y + pill.height)
+            fabRect()
     }
 
     private fun translate(bmp: Bitmap, gen: Int) {
@@ -239,7 +240,7 @@ class OverlayService : Service() {
                 val moved = scrolled - start
                 val jobs = readBubbles(result, found).filter { b ->
                     val now = Rect(b.box).apply { offset(0, moved) }
-                    b.box.top > 8 && !Rect.intersects(b.box, pillRect()) && !Rect.intersects(now, pillRect()) && b.box.bottom < bmp.height - 8 && patches.none {
+                    b.box.top > 8 && !Rect.intersects(b.box, fabRect()) && !Rect.intersects(now, fabRect()) && b.box.bottom < bmp.height - 8 && patches.none {
                         Rect.intersects(now, Rect(it.lp.x, it.lp.y, it.lp.x + it.lp.width, it.lp.y + it.lp.height))
                     }
                 }.map { b ->
@@ -276,8 +277,8 @@ class OverlayService : Service() {
         layer = v
         border.pen = true
         wm.addView(v, params(-1, -1, 0, 0, true))
-        // Pill harus tetap di atas lapisan supaya bisa dipakai keluar dari mode
-        ui.post { if (layer != null) { wm.removeView(pill); wm.addView(pill, pillLp) } }
+        // FAB harus tetap di atas lapisan supaya bisa dipakai keluar dari mode
+        ui.post { if (layer != null) { wm.removeView(fab); wm.addView(fab, fabLp) } }
         return true
     }
 
@@ -288,7 +289,7 @@ class OverlayService : Service() {
         selected = null
         border.pen = false
         lastMove = SystemClock.uptimeMillis()
-        pill.setLineActive(false)
+        fab.setLineActive(false)
     }
 
     private fun select(p: Patch?) {
