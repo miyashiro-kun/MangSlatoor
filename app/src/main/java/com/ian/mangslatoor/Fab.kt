@@ -13,6 +13,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -36,13 +38,14 @@ import kotlin.math.sin
  * keluar membentuk busur melingkar dan tersambung ke FAB lewat leher cairan (metaball).
  * Busur selalu menghadap ke tengah layar, jadi tidak ada tombol yang keluar dari layar.
  *
- * Jendela overlay hanya membesar selama menu terbuka, supaya area di sekitar FAB
- * tetap bisa disentuh saat menu tertutup.
+ * Jendela FAB tidak pernah berubah ukuran atau posisi (perubahan jendela dianimasikan sistem dan
+ * membuat FAB melompat). Saat menu terbuka, jendela kedua dipasang di atasnya dan dilepas lagi saat tertutup.
  */
 class Fab(
     context: Context,
     private val wm: WindowManager,
     private val lp: WindowManager.LayoutParams,
+    private val makeLp: (Int, Int, Int, Int) -> WindowManager.LayoutParams,
     selected: String,
     private val onMode: (String) -> Unit,
     private val onPause: () -> Boolean,
@@ -117,12 +120,10 @@ class Fab(
     private var anim: ValueAnimator? = null
     private var radius = baseRadius
     private val extent = RectF()
-    private var homeX = 0
-    private var homeY = 0
-    private var homeSize = 0
-    private var attached = false
-    private var pivotX = -1f
-    private var pivotY = -1f
+    private var menu: Menu? = null
+    private var menuLp: WindowManager.LayoutParams? = null
+    private var pivotX = 0f
+    private var pivotY = 0f
 
     private val overshoot = OvershootInterpolator(1.7f)
     private val decel = DecelerateInterpolator()
@@ -138,8 +139,6 @@ class Fab(
 
     init {
         contentDescription = "Menu penerjemah"
-        // Sentuhan di luar jendela menutup menu
-        lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
 
         listOf("id" to "ID", "en" to "EN", "romaji" to "Romaji").forEach { (key, label) ->
             val item = Item(label, 0)
@@ -177,9 +176,10 @@ class Fab(
 
     /** Area layar yang sedang dipakai FAB (termasuk tombol aksi saat menu terbuka). */
     fun screenRect(): Rect {
-        if (!expanded) return Rect(lp.x, lp.y, lp.x + lp.width, lp.y + lp.height)
-        val cx = lp.x + pivotX
-        val cy = lp.y + pivotY
+        val m = menuLp
+        if (!expanded || m == null) return Rect(lp.x, lp.y, lp.x + lp.width, lp.y + lp.height)
+        val cx = m.x + pivotX
+        val cy = m.y + pivotY
         return Rect(
             (cx + extent.left).toInt(), (cy + extent.top).toInt(),
             ceil(cx + extent.right).toInt(), ceil(cy + extent.bottom).toInt()
@@ -244,12 +244,6 @@ class Fab(
         }
     }
 
-    private fun resizeWindow(size: Int, x: Int, y: Int) {
-        lp.width = size; lp.height = size
-        lp.x = x; lp.y = y
-        if (attached) wm.updateViewLayout(this, lp)
-    }
-
     // ---- Buka / tutup ----
 
     private fun animate(ms: Long, done: () -> Unit) {
@@ -257,7 +251,7 @@ class Fab(
         val a = ValueAnimator.ofFloat(0f, 1f)
         a.duration = ms
         a.interpolator = LinearInterpolator()
-        a.addUpdateListener { t = it.animatedValue as Float; invalidate() }
+        a.addUpdateListener { t = it.animatedValue as Float; menu?.invalidate() }
         a.addListener(object : AnimatorListenerAdapter() {
             private var cancelled = false
             override fun onAnimationCancel(animation: Animator) { cancelled = true }
@@ -269,22 +263,30 @@ class Fab(
 
     private fun expand() {
         if (expanded && !closing) return
-        if (!expanded) { homeX = lp.x; homeY = lp.y; homeSize = lp.width }
-        val cx = homeX + homeSize / 2
-        val cy = homeY + homeSize / 2
-        layoutArc()
-        val screen = wm.maximumWindowMetrics.bounds
-        val size = min(max(homeSize, (2 * (radius * 1.14f + rSat + dp(8f))).toInt()), min(screen.width(), screen.height()))
-        // Jendela tidak boleh keluar layar (sistem akan menggesernya); pusat FAB dihitung ulang di dalamnya
-        val wx = (cx - size / 2).coerceIn(0, max(0, screen.width() - size))
-        val wy = (cy - size / 2).coerceIn(0, max(0, screen.height() - size))
-        pivotX = (cx - wx).toFloat()
-        pivotY = (cy - wy).toFloat()
-        resizeWindow(size, wx, wy)
+        if (menu == null) {
+            layoutArc()
+            val screen = wm.maximumWindowMetrics.bounds
+            val cx = lp.x + lp.width / 2
+            val cy = lp.y + lp.height / 2
+            val size = min((2 * (radius * 1.14f + rSat + dp(8f))).toInt(), min(screen.width(), screen.height()))
+            // Jendela menu selalu di dalam layar; pusat FAB dihitung ulang di dalamnya
+            val wx = (cx - size / 2).coerceIn(0, max(0, screen.width() - size))
+            val wy = (cy - size / 2).coerceIn(0, max(0, screen.height() - size))
+            pivotX = (cx - wx).toFloat()
+            pivotY = (cy - wy).toFloat()
+            val mlp = makeLp(size, size, wx, wy)
+            // Sentuhan di luar jendela menu menutup menu
+            mlp.flags = mlp.flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+            val m = Menu()
+            menu = m
+            menuLp = mlp
+            wm.addView(m, mlp)
+        }
         expanded = true
         closing = false
         t = 0f
-        animate(520L) { t = 1f; invalidate() }
+        animate(520L) { t = 1f; menu?.invalidate() }
+        invalidate()
         onChanged()
     }
 
@@ -296,29 +298,54 @@ class Fab(
             expanded = false
             closing = false
             t = 0f
-            pivotX = -1f
-            resizeWindow(homeSize, homeX, homeY)
+            removeMenu()
             invalidate()
             onChanged()
         }
     }
 
-    override fun onAttachedToWindow() { super.onAttachedToWindow(); attached = true }
+    private fun removeMenu() {
+        val m = menu ?: return
+        menu = null
+        menuLp = null
+        try { wm.removeView(m) } catch (_: IllegalArgumentException) {}
+    }
 
     override fun onDetachedFromWindow() {
-        // Selesaikan animasi supaya keadaan akhirnya benar kalau tampilan dipasang ulang
-        attached = false
-        anim?.end()
+        // Dilepas (mis. dipasang ulang di atas lapisan gambar): tutup menu seketika
+        anim?.cancel()
+        anim = null
+        expanded = false
+        closing = false
+        t = 0f
+        val m = menu
+        menu = null
+        menuLp = null
+        if (m != null) Handler(Looper.getMainLooper()).post {
+            try { wm.removeView(m) } catch (_: IllegalArgumentException) {}
+        }
         super.onDetachedFromWindow()
     }
 
     // ---- Sentuhan ----
 
-    private fun tap(x: Float, y: Float) {
-        if (!expanded) { expand(); return }
+    private fun menuTap(x: Float, y: Float) {
         if (closing) return
         val hit = items.firstOrNull { it.p > 0.6f && hypot(x - it.x, y - it.y) <= max(it.r, dp(24f)) }
         if (hit != null) hit.tap() else collapse()
+    }
+
+    /** Jendela menu: tombol aksi dan leher cairan. */
+    private inner class Menu : View(this@Fab.context) {
+        override fun onDraw(c: Canvas) = render(c, pivotX, pivotY, true)
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_UP -> menuTap(e.x, e.y)
+                MotionEvent.ACTION_OUTSIDE -> { collapse(); return false }
+            }
+            return true
+        }
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -329,15 +356,13 @@ class Fab(
                 dragging = false
             }
             MotionEvent.ACTION_MOVE -> {
-                // Menggeser hanya saat menu tertutup
                 if (!dragging && !expanded && (abs(e.rawX - downX) > slop || abs(e.rawY - downY) > slop)) dragging = true
                 if (dragging) {
                     onDrag((e.rawX - lastX).toInt(), (e.rawY - lastY).toInt())
                     lastX = e.rawX; lastY = e.rawY
                 }
             }
-            MotionEvent.ACTION_UP -> if (!dragging) tap(e.x, e.y)
-            MotionEvent.ACTION_OUTSIDE -> { collapse(); return false }
+            MotionEvent.ACTION_UP -> if (!dragging) expand()
         }
         return true
     }
@@ -428,16 +453,17 @@ class Fab(
         dr.draw(c)
     }
 
-    override fun onDraw(c: Canvas) {
-        val mx = if (pivotX >= 0f) pivotX else width / 2f
-        val my = if (pivotY >= 0f) pivotY else height / 2f
-        pose(mx, my)
+    override fun onDraw(c: Canvas) = render(c, width / 2f, height / 2f, false)
+
+    /** [full] = gambar lengkap (jendela menu); kalau tidak, hanya FAB-nya (jendela FAB, selalu dalam keadaan tertutup). */
+    private fun render(c: Canvas, mx: Float, my: Float, full: Boolean) {
+        if (full) pose(mx, my)
 
         // Lapis pertama: garis tepi. Lapis kedua: isi. Hasilnya garis tepi hanya di sisi luar gabungan bentuk.
         for (pass in 0..1) {
             val paint = if (pass == 0) outline else fill
             c.drawCircle(mx, my, rMain, paint)
-            items.forEach {
+            if (full) items.forEach {
                 if (it.p > 0f) {
                     c.drawCircle(it.x, it.y, it.r, paint)
                     joint(c, mx, my, rMain, it.x, it.y, it.r, paint)
@@ -446,14 +472,14 @@ class Fab(
         }
 
         // Ikon FAB: "+" berputar jadi "×" saat menu terbuka
-        val open = openness()
+        val open = if (full) openness() else 0f
         c.save()
         c.rotate(45f * open, mx, my)
         glyph(c, R.drawable.ic_add, mx, my, dp(26f), onFill, 255)
         c.restore()
 
-        // Lencana jeda di pojok FAB saat menu tertutup
-        if (paused && open < 1f) {
+        // Lencana jeda di pojok FAB
+        if (paused && open < 1f && (full || !expanded)) {
             val a = ((1f - open) * 255).toInt()
             val bx = mx + rMain * 0.72f
             val by = my - rMain * 0.72f
@@ -464,6 +490,7 @@ class Fab(
             glyph(c, R.drawable.ic_pause, bx, by, dp(12f), fillColor, a)
         }
 
+        if (!full) return
         items.forEach { item ->
             if (item.p <= 0.55f) return@forEach
             val alpha = (((item.p - 0.55f) / 0.45f).coerceIn(0f, 1f) * 255).toInt()

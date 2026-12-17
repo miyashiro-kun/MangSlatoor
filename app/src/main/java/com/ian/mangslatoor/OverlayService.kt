@@ -90,7 +90,7 @@ class OverlayService : Service() {
         add(border, params(-1, -1, 0, 0, false))
         val prefs = getSharedPreferences("s", MODE_PRIVATE)
         fabLp = params(dp(Fab.WINDOW_DP), dp(Fab.WINDOW_DP), dp(16), s.height() - dp(160), true)
-        fab = Fab(host, wm, fabLp, prefs.getString("mode", "id")!!,
+        fab = Fab(host, wm, fabLp, { w, h, x, y -> params(w, h, x, y, true) }, prefs.getString("mode", "id")!!,
             onMode = { prefs.edit().putString("mode", it).apply(); clear(); dirty = true },
             onPause = { auto = !auto; if (auto) dirty = true else { exitPen(); clear() }; auto },
             onLine = ::togglePen,
@@ -279,7 +279,7 @@ class OverlayService : Service() {
         border.pen = true
         wm.addView(v, params(-1, -1, 0, 0, true))
         // FAB harus tetap di atas lapisan supaya bisa dipakai keluar dari mode
-        ui.post { if (layer != null) { wm.removeView(fab); wm.addView(fab, fabLp) } }
+        ui.post { if (layer != null) { wm.removeView(fab); wm.addView(fab, fabLp); updateMasks() } }
         return true
     }
 
