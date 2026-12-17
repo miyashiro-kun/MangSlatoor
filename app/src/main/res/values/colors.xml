@@ -1,1 +1,6 @@
-<resources><color name="ic_bg">#EADDFF</color><color name="ic_fg">#4F378B</color></resources>
+<resources>
+    <color name="ic_ink">#1A1A2E</color>
+    <color name="ic_dots">#2E2E55</color>
+    <color name="ic_paper">#FFFFFF</color>
+    <color name="ic_red">#E63946</color>
+</resources>

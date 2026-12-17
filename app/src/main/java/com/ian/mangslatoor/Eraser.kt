@@ -4,12 +4,16 @@ import android.graphics.*
 import android.text.*
 import kotlin.math.*
 
-class Erased(val rect: Rect, val image: Bitmap)
+/** Balon yang sudah dihapus teks aslinya. [base] masih kosong, teks terjemahan digambar lewat [render]. */
+class Erased(val rect: Rect, val base: Bitmap, val area: Rect, val light: Boolean)
+
+/** Skala teks terkecil yang boleh dipilih pengguna (1.0 = ukuran terbesar yang masih muat). */
+const val MIN_SCALE = 0.4f
 
 private fun lum(c: Int) = (Color.red(c) * 3 + Color.green(c) * 6 + Color.blue(c)) / 10
 
-/** Hapus teks asli di dalam balon, lalu tulis terjemahannya di bitmap yang sama. */
-fun redraw(src: Bitmap, raw: Rect, text: String, density: Float): Erased? {
+/** Hapus teks asli di dalam balon. Terjemahan ditulis kemudian oleh [render]. */
+fun redraw(src: Bitmap, raw: Rect, density: Float): Erased? {
     val box = Rect(raw)
     if (!box.intersect(0, 0, src.width, src.height)) return null
     // Warna kertas = piksel terang yang umum di area teks
@@ -81,7 +85,7 @@ fun redraw(src: Bitmap, raw: Rect, text: String, density: Float): Erased? {
         area = Rect(inner).apply { inset(-extra, -2); intersect(0, 0, w, h) }
         bounds.set(area)
     } else {
-        area = Rect(bounds).apply { inset((width() * 0.16f).toInt(), (height() * 0.14f).toInt()) }
+        area = Rect(bounds).apply { inset((width() * 0.12f).toInt(), (height() * 0.12f).toInt()) }
     }
 
     // Yang bisa dicapai dari tepi jendela berarti di luar balon. Sisanya isi balon dan huruf.
@@ -104,23 +108,51 @@ fun redraw(src: Bitmap, raw: Rect, text: String, density: Float): Erased? {
     val image = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     image.setPixels(out, 0, w, 0, 0, w, h)
 
-    val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
-    tp.color = if (lum(paper) > 128) Color.BLACK else Color.WHITE
-    tp.typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+    val used = Bitmap.createBitmap(image, bounds.left, bounds.top, bounds.width(), bounds.height())
+    val local = Rect(area).apply { offset(-bounds.left, -bounds.top) }
+    return Erased(Rect(bounds).apply { offset(win.left, win.top) }, used, local, lum(paper) > 128)
+}
+
+private fun textPaint(light: Boolean) = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = if (light) Color.BLACK else Color.WHITE
+    typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+}
+
+private fun layoutOf(text: String, tp: TextPaint, width: Int) =
+    StaticLayout.Builder.obtain(text, 0, text.length, tp, width)
+        .setAlignment(Layout.Alignment.ALIGN_CENTER)
+        .setLineSpacing(0f, 0.92f)
+        .build()
+
+private fun fits(text: String, tp: TextPaint, size: Float, area: Rect): Boolean {
+    tp.textSize = size
     val width = max(area.width(), 1)
-    var size = 18 * density
-    var layout: StaticLayout
-    do {
-        tp.textSize = size
-        layout = StaticLayout.Builder.obtain(text, 0, text.length, tp, width)
-            .setAlignment(Layout.Alignment.ALIGN_CENTER).build()
-        size -= 1f
-        val tooWide = text.split(" ").any { tp.measureText(it) > width }
-    } while ((layout.height > area.height() || tooWide) && size > 7 * density)
-    Canvas(image).apply {
-        translate(area.left.toFloat(), area.exactCenterY() - layout.height / 2f)
+    if (text.split(" ").any { tp.measureText(it) > width }) return false
+    return layoutOf(text, tp, width).height <= area.height()
+}
+
+/** Ukuran huruf terbesar yang masih muat di area (dicari dengan bagi dua). */
+private fun fitSize(text: String, tp: TextPaint, area: Rect, density: Float): Float {
+    var lo = 4 * density
+    var hi = 18 * density
+    if (fits(text, tp, hi, area)) return hi
+    if (!fits(text, tp, lo, area)) return lo
+    repeat(8) {
+        val mid = (lo + hi) / 2
+        if (fits(text, tp, mid, area)) lo = mid else hi = mid
+    }
+    return lo
+}
+
+/** Gambar terjemahan di atas balon kosong. [scale] 1.0 = terbesar yang muat, lebih kecil = huruf diperkecil. */
+fun render(e: Erased, text: String, scale: Float, density: Float): Bitmap {
+    val out = e.base.copy(Bitmap.Config.ARGB_8888, true)
+    val tp = textPaint(e.light)
+    tp.textSize = fitSize(text, tp, e.area, density) * scale.coerceIn(MIN_SCALE, 1f)
+    val layout = layoutOf(text, tp, max(e.area.width(), 1))
+    Canvas(out).apply {
+        translate(e.area.left.toFloat(), e.area.exactCenterY() - layout.height / 2f)
         layout.draw(this)
     }
-    val used = Bitmap.createBitmap(image, bounds.left, bounds.top, bounds.width(), bounds.height())
-    return Erased(Rect(bounds).apply { offset(win.left, win.top) }, used)
+    return out
 }

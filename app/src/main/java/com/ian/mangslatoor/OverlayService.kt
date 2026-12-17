@@ -19,9 +19,10 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import kotlin.math.abs
+import kotlin.math.hypot
 
 class OverlayService : Service() {
-    private class Patch(val view: View, val lp: WindowManager.LayoutParams)
+    private class Patch(val view: ImageView, val lp: WindowManager.LayoutParams, val e: Erased, val text: String, var scale: Float)
 
     private lateinit var host: A11y
     private lateinit var wm: WindowManager
@@ -46,10 +47,15 @@ class OverlayService : Service() {
     @Volatile private var busy = false
     @Volatile private var auto = true
     @Volatile private var dirty = true
-    @Volatile private var drawing = false
+    @Volatile private var penDown = false
+    @Volatile private var selected: Patch? = null
+    // Selama jari menggambar atau ada terjemahan yang dipilih, jangan baca layar (ada garis/bingkai di atasnya)
+    private val drawing: Boolean get() = penDown || selected != null
+    private val scales = HashMap<String, Float>()
+    private lateinit var border: Border
     @Volatile private var generation = 0
     private val hints = java.util.concurrent.CopyOnWriteArrayList<Hint>()
-    private var layer: StrokeLayer? = null
+    private var layer: PenLayer? = null
     private var scrolled = 0
     private var held: Image? = null
     private var previous: IntArray? = null
@@ -79,13 +85,14 @@ class OverlayService : Service() {
         display = p.createVirtualDisplay("tl", s.width(), s.height(), resources.displayMetrics.densityDpi,
             0, reader.surface, null, null)
 
-        add(Border(), params(-1, -1, 0, 0, false))
+        border = Border()
+        add(border, params(-1, -1, 0, 0, false))
         val prefs = getSharedPreferences("s", MODE_PRIVATE)
         pillLp = params(-2, -2, dp(16), s.height() - dp(160), true)
         pill = Pill(host, prefs.getString("mode", "id")!!,
             onMode = { prefs.edit().putString("mode", it).apply(); clear(); dirty = true },
-            onPause = { auto = !auto; if (auto) dirty = true else { endLine(); clear() }; auto },
-            onLine = ::toggleLine,
+            onPause = { auto = !auto; if (auto) dirty = true else { exitPen(); clear() }; auto },
+            onLine = ::togglePen,
             onClose = { stopSelf() },
             onDrag = { dx, dy ->
                 pillLp.x = (pillLp.x + dx).coerceIn(0, maxOf(0, s.width() - pill.width))
@@ -195,6 +202,7 @@ class OverlayService : Service() {
             if (it.lp.y + it.lp.height < 0 || it.lp.y > height) {
                 wm.removeView(it.view)
                 patches.remove(it)
+                if (selected === it) selected = null
             } else wm.updateViewLayout(it.view, it.lp)
         }
         updateMasks()
@@ -260,60 +268,139 @@ class OverlayService : Service() {
             .addOnSuccessListener { cache[key] = it }
     }
 
-    /** Mode menggaris: tarik garis searah tulisan, mendatar = baris, menurun = kolom. */
-    private fun toggleLine(): Boolean {
-        if (layer != null) { endLine(); return false }
+    /** Mode gambar: lapisan sentuh menutupi layar (scroll terkunci). Garis = arah baca, lingkaran = pilih terjemahan. */
+    private fun togglePen(): Boolean {
+        if (layer != null) { exitPen(); return false }
         if (!auto) return false
-        val v = StrokeLayer()
+        val v = PenLayer()
         layer = v
-        drawing = true
+        border.pen = true
         wm.addView(v, params(-1, -1, 0, 0, true))
-        // Pill harus tetap di atas lapisan supaya bisa dipakai membatalkan
+        // Pill harus tetap di atas lapisan supaya bisa dipakai keluar dari mode
         ui.post { if (layer != null) { wm.removeView(pill); wm.addView(pill, pillLp) } }
         return true
     }
 
-    private fun endLine() {
+    private fun exitPen() {
         layer?.let { wm.removeView(it) }
         layer = null
-        drawing = false
+        penDown = false
+        selected = null
+        border.pen = false
         lastMove = SystemClock.uptimeMillis()
         pill.setLineActive(false)
     }
 
-    private fun onStroke(x0: Float, y0: Float, x1: Float, y1: Float, box: RectF) {
-        endLine()
-        val dx = abs(x1 - x0)
-        val dy = abs(y1 - y0)
-        if (maxOf(dx, dy) < dp(24)) return // terlalu pendek, anggap batal
+    private fun select(p: Patch?) {
+        selected = p
+        lastMove = SystemClock.uptimeMillis()
+        layer?.invalidate()
+    }
+
+    private fun patchRect(p: Patch) = Rect(p.lp.x, p.lp.y, p.lp.x + p.lp.width, p.lp.y + p.lp.height)
+
+    /** Panel tombol A- / A+ / Selesai, di bawah terjemahan yang dipilih (atau di atasnya kalau tidak muat). */
+    private fun panelRect(p: Patch): Rect {
+        val s = wm.maximumWindowMetrics.bounds
+        val w = dp(192)
+        val h = dp(44)
+        val left = (p.lp.x + p.lp.width / 2 - w / 2).coerceIn(dp(8), maxOf(dp(8), s.width() - w - dp(8)))
+        var top = p.lp.y + p.lp.height + dp(10)
+        if (top + h > s.height() - dp(24)) top = p.lp.y - h - dp(10)
+        top = top.coerceIn(dp(8), maxOf(dp(8), s.height() - h - dp(8)))
+        return Rect(left, top, left + w, top + h)
+    }
+
+    /** Ubah ukuran huruf terjemahan yang dipilih. Tetap di dalam balon: paling besar = ukuran yang masih muat. */
+    private fun resize(f: Float) {
+        val p = selected ?: return
+        val s = (p.scale * f).coerceIn(MIN_SCALE, 1f)
+        if (abs(s - p.scale) < 0.005f) return
+        p.scale = s
+        scales[p.text] = s
+        p.view.setImageBitmap(render(p.e, p.text, s, resources.displayMetrics.density))
+        layer?.invalidate()
+    }
+
+    private fun tap(x: Float, y: Float) {
+        val sel = selected
+        if (sel != null) {
+            val r = panelRect(sel)
+            if (r.contains(x.toInt(), y.toInt())) {
+                when (((x - r.left) * 3 / r.width()).toInt()) {
+                    0 -> resize(0.9f)
+                    1 -> resize(1.1f)
+                    else -> select(null)
+                }
+                return
+            }
+        }
+        select(patches.lastOrNull { patchRect(it).contains(x.toInt(), y.toInt()) })
+    }
+
+    /** Lingkaran: pilih terjemahan yang paling banyak berada di dalamnya. */
+    private fun lasso(geo: Path) {
+        val s = wm.maximumWindowMetrics.bounds
+        val region = Region()
+        region.setPath(geo, Region(0, 0, s.width(), s.height()))
+        var best: Patch? = null
+        var bestN = 0
+        for (p in patches) {
+            var n = 0
+            for (i in 0..4) for (j in 0..4) {
+                val x = p.lp.x + p.lp.width * (2 * i + 1) / 10
+                val y = p.lp.y + p.lp.height * (2 * j + 1) / 10
+                if (region.contains(x, y)) n++
+            }
+            if (n > bestN) { best = p; bestN = n }
+        }
+        select(best)
+    }
+
+    /** Garis: arah garis = arah baca. Terjemahan lama di bawahnya dihapus lalu dibaca ulang. */
+    private fun orientation(dx: Float, dy: Float, box: RectF) {
         val area = Rect(box.left.toInt(), box.top.toInt(), box.right.toInt(), box.bottom.toInt())
             .apply { inset(-dp(16), -dp(16)) }
         hints.add(Hint(area, dy > dx))
         generation++
-        // Hapus terjemahan lama di bawah garis supaya teks aslinya terbaca ulang
         patches.toList().forEach {
-            if (Rect.intersects(area, Rect(it.lp.x, it.lp.y, it.lp.x + it.lp.width, it.lp.y + it.lp.height))) {
+            if (Rect.intersects(area, patchRect(it))) {
                 wm.removeView(it.view)
                 patches.remove(it)
+                if (selected === it) selected = null
             }
         }
         updateMasks()
         dirty = true
     }
 
+    private fun onPenUp(sx: Float, sy: Float, ex: Float, ey: Float, len: Float, box: RectF, geo: Path) {
+        val dx = abs(ex - sx)
+        val dy = abs(ey - sy)
+        val closed = len > dp(80) && minOf(box.width(), box.height()) > dp(28) && hypot(dx, dy) < len * 0.3f
+        when {
+            closed -> { geo.close(); lasso(geo) }
+            maxOf(dx, dy) >= dp(24) -> orientation(dx, dy, box)
+            len < dp(16) -> tap(ex, ey)
+        }
+    }
+
     private fun place(bmp: Bitmap, box: Rect, text: String, moved: Int) {
-        val e = redraw(bmp, box, text, resources.displayMetrics.density) ?: return
+        val d = resources.displayMetrics.density
+        val e = redraw(bmp, box, d) ?: return
+        val scale = scales[text] ?: 1f
         val v = ImageView(host)
-        v.setImageBitmap(e.image)
+        v.setImageBitmap(render(e, text, scale, d))
         val lp = params(e.rect.width(), e.rect.height(), e.rect.left, e.rect.top + moved, false)
         wm.addView(v, lp)
-        patches.add(Patch(v, lp))
+        patches.add(Patch(v, lp, e, text, scale))
         updateMasks()
     }
 
     private fun clear() {
         patches.forEach { wm.removeView(it.view) }
         patches.clear()
+        selected = null
         updateMasks()
     }
 
@@ -335,42 +422,81 @@ class OverlayService : Service() {
         translators.values.forEach { it.close() }
     }
 
-    private inner class StrokeLayer : View(host) {
-        private val path = Path()
+    private inner class PenLayer : View(host) {
+        private val path = Path()   // untuk digambar (koordinat view)
+        private val geo = Path()    // untuk dihitung (koordinat layar)
+        private val box = RectF()
+        private var sx = 0f
+        private var sy = 0f
+        private var lx = 0f
+        private var ly = 0f
+        private var len = 0f
+        private var multi = false
+        private val amber = Color.rgb(255, 193, 7)
         private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            color = Color.rgb(255, 193, 7)
+            color = amber
             strokeWidth = dp(4).toFloat()
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
+        private val frame = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = amber
+            strokeWidth = dp(2).toFloat()
+            pathEffect = DashPathEffect(floatArrayOf(dp(8).toFloat(), dp(6).toFloat()), 0f)
+        }
+        private val panel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 32, 33, 36) }
         private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = dp(14).toFloat()
+            textSize = dp(15).toFloat()
             textAlign = Paint.Align.CENTER
-            setShadowLayer(6f, 0f, 0f, Color.BLACK)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
-        private val box = RectF()
-        private var sx = 0f
-        private var sy = 0f
+        private val pinch = ScaleGestureDetector(host, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean { resize(d.scaleFactor); return true }
+        }).apply { isQuickScaleEnabled = false }
 
         override fun onDraw(c: Canvas) {
-            c.drawColor(0x33000000)
-            c.drawText("Garis searah tulisan:  \u2192 mendatar   \u2193 menurun", width / 2f, dp(72).toFloat(), label)
             c.drawPath(path, line)
+            val p = selected ?: return
+            c.drawRect(RectF(patchRect(p)), frame)
+            val r = panelRect(p)
+            c.drawRoundRect(RectF(r), dp(22).toFloat(), dp(22).toFloat(), panel)
+            val cell = r.width() / 3f
+            val y = r.exactCenterY() - (label.descent() + label.ascent()) / 2
+            listOf("A\u2212", "A+", "Selesai").forEachIndexed { i, t -> c.drawText(t, r.left + cell * (i + 0.5f), y, label) }
         }
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
+            pinch.onTouchEvent(e)
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    path.reset()
-                    path.moveTo(e.x, e.y)
-                    sx = e.rawX; sy = e.rawY
+                    multi = false
+                    penDown = true
+                    path.reset(); geo.reset()
+                    path.moveTo(e.x, e.y); geo.moveTo(e.rawX, e.rawY)
+                    sx = e.rawX; sy = e.rawY; lx = sx; ly = sy; len = 0f
                     box.set(sx, sy, sx, sy)
                 }
-                MotionEvent.ACTION_MOVE -> { path.lineTo(e.x, e.y); box.union(e.rawX, e.rawY) }
-                MotionEvent.ACTION_UP -> { box.union(e.rawX, e.rawY); onStroke(sx, sy, e.rawX, e.rawY, box); return true }
-                MotionEvent.ACTION_CANCEL -> { endLine(); return true }
+                MotionEvent.ACTION_POINTER_DOWN -> { multi = true; path.reset(); geo.reset() }
+                MotionEvent.ACTION_MOVE -> if (!multi) {
+                    path.lineTo(e.x, e.y); geo.lineTo(e.rawX, e.rawY)
+                    len += hypot(e.rawX - lx, e.rawY - ly)
+                    lx = e.rawX; ly = e.rawY
+                    box.union(lx, ly)
+                }
+                MotionEvent.ACTION_UP -> {
+                    penDown = false
+                    lastMove = SystemClock.uptimeMillis()
+                    path.reset()
+                    if (!multi) {
+                        len += hypot(e.rawX - lx, e.rawY - ly)
+                        box.union(e.rawX, e.rawY)
+                        onPenUp(sx, sy, e.rawX, e.rawY, len, box, geo)
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> { penDown = false; lastMove = SystemClock.uptimeMillis(); path.reset() }
             }
             invalidate()
             return true
@@ -379,6 +505,9 @@ class OverlayService : Service() {
 
     private inner class Border : View(host) {
         private val paint = Paint().apply { style = Paint.Style.STROKE; color = Color.rgb(103, 80, 164) }
+        /** Garis tepi berubah jadi oranye selama mode gambar aktif. */
+        var pen = false
+            set(v) { field = v; paint.color = if (v) Color.rgb(255, 160, 0) else Color.rgb(103, 80, 164); invalidate() }
         override fun onDraw(c: Canvas) {
             paint.strokeWidth = dp(4).toFloat()
             paint.isAntiAlias = true

@@ -81,7 +81,7 @@ class Pill(
             chips[mode] = chip(label) { mark(mode); onMode(mode) }
         }
         mark(selected)
-        lineButton = icon(R.drawable.ic_line, "Garis arah baca", 40) { setLineActive(onLine()) }
+        lineButton = icon(R.drawable.ic_line, "Mode gambar", 40) { setLineActive(onLine()) }
         icon(R.drawable.ic_pause, "Jeda atau lanjutkan", 40) {
             it.setImageResource(if (onPause()) R.drawable.ic_pause else R.drawable.ic_play)
         }
