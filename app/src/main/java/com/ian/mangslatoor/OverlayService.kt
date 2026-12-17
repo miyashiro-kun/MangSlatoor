@@ -5,180 +5,248 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
-import android.text.*
 import android.view.*
 import android.widget.Button
-import android.widget.Toast
+import android.widget.ImageView
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.nl.translate.*
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
-
-class Patch(val box: Rect, val text: String, val bg: Int)
+import kotlin.math.abs
 
 class OverlayService : Service() {
-    private val wm by lazy { getSystemService(WindowManager::class.java) }
+    private class Patch(val view: View, val lp: WindowManager.LayoutParams)
+
+    private lateinit var host: A11y
+    private lateinit var wm: WindowManager
     private val ui = Handler(Looper.getMainLooper())
+    private val thread = HandlerThread("frames")
+    private lateinit var frames: Handler
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val ocr = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
     private val translator = Translation.getClient(
         TranslatorOptions.Builder().setSourceLanguage(TranslateLanguage.JAPANESE)
             .setTargetLanguage(TranslateLanguage.INDONESIAN).build())
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
-    private var reader: ImageReader? = null
-    private val views = mutableListOf<View>()
-    private lateinit var layer: Layer
-    private lateinit var action: Button
-    private var busy = false
-    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private lateinit var reader: ImageReader
+    private val controls = mutableListOf<View>()
+    private val patches = mutableListOf<Patch>()
+    @Volatile private var masks = listOf<Rect>()
+    @Volatile private var busy = false
+    @Volatile private var auto = true
+    @Volatile private var dirty = true
+    private var scrolled = 0
+    private var held: Image? = null
+    private var previous: IntArray? = null
+    private var lastMove = 0L
 
     override fun onBind(i: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (projection != null) return START_NOT_STICKY
-        val data = intent?.getParcelableExtra<Intent>("data") ?: run { stopSelf(); return START_NOT_STICKY }
+        val data = intent?.getParcelableExtra<Intent>("data")
+        val a = A11y.instance
+        if (data == null || a == null) { stopSelf(); return START_NOT_STICKY }
+        host = a
+        wm = a.getSystemService(WindowManager::class.java)
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel("o", "Overlay", NotificationManager.IMPORTANCE_LOW))
         startForeground(1, Notification.Builder(this, "o").setSmallIcon(R.drawable.ic_fg)
             .setContentTitle("Layer penerjemah aktif").build(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-
         val p = getSystemService(MediaProjectionManager::class.java).getMediaProjection(Activity.RESULT_OK, data)!!
         projection = p
         p.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() = stopSelf()
         }, ui)
         val s = wm.maximumWindowMetrics.bounds
-        val r = ImageReader.newInstance(s.width(), s.height(), PixelFormat.RGBA_8888, 2)
-        reader = r
+        reader = ImageReader.newInstance(s.width(), s.height(), PixelFormat.RGBA_8888, 3)
         display = p.createVirtualDisplay("tl", s.width(), s.height(), resources.displayMetrics.densityDpi,
-            0, r.surface, null, null)
+            0, reader.surface, null, null)
 
-        // Layer penuh: sentuhan tembus. Alpha 0.8 adalah batas Android 12+.
-        layer = Layer()
-        add(layer, -1, -1, Gravity.TOP or Gravity.LEFT,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, 0.8f)
-        add(Button(this).apply { text = "✕"; setOnClickListener { stopSelf() } },
-            dp(48), dp(48), Gravity.TOP or Gravity.RIGHT)
-        action = Button(this).apply { text = "訳"; setOnClickListener { toggle() } }
-        add(action, dp(56), dp(56), Gravity.BOTTOM or Gravity.RIGHT)
+        add(Border(), params(-1, -1, 0, 0, false))
+        add(Button(host).apply { text = "✕"; setOnClickListener { stopSelf() } },
+            params(dp(48), dp(48), s.width() - dp(52), dp(36), true))
+        val toggle = Button(host).apply { text = "⏸" }
+        toggle.setOnClickListener {
+            auto = !auto
+            toggle.text = if (auto) "⏸" else "▶"
+            if (auto) dirty = true else clear()
+        }
+        add(toggle, params(dp(56), dp(56), s.width() - dp(60), s.height() - dp(160), true))
+        thread.start()
+        frames = Handler(thread.looper)
+        frames.post(::tick)
         return START_NOT_STICKY
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private fun add(v: View, w: Int, h: Int, g: Int, extra: Int = 0, a: Float = 1f) {
-        val lp = WindowManager.LayoutParams(w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or extra,
-            PixelFormat.TRANSLUCENT)
-        lp.gravity = g
-        lp.alpha = a
-        lp.fitInsetsTypes = 0
-        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-        if (g and Gravity.TOP == Gravity.TOP && w > 0) lp.y = dp(36)
-        if (g and Gravity.BOTTOM == Gravity.BOTTOM && w > 0) lp.y = dp(96)
-        wm.addView(v, lp)
-        views.add(v)
+    private fun params(w: Int, h: Int, x: Int, y: Int, touch: Boolean) = WindowManager.LayoutParams(w, h,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            (if (touch) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
+        PixelFormat.TRANSLUCENT).also {
+        it.gravity = Gravity.TOP or Gravity.LEFT
+        it.x = x
+        it.y = y
+        it.fitInsetsTypes = 0
+        it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        if (Build.VERSION.SDK_INT >= 34) it.setCanPlayMoveAnimation(false)
     }
 
-    private fun toggle() {
-        if (busy) return
-        if (layer.patches.isNotEmpty()) { layer.show(emptyList()); action.text = "訳"; return }
-        busy = true
-        views.forEach { it.visibility = View.INVISIBLE }
-        reader?.acquireLatestImage()?.close()
-        ui.postDelayed({ grab() }, 300)
-    }
+    private fun add(v: View, lp: WindowManager.LayoutParams) { wm.addView(v, lp); controls.add(v) }
 
-    private fun grab() {
+    // Berjalan di thread terpisah, sekitar 30 kali per detik
+    private fun tick() {
         if (projection == null) return
-        val img = reader?.acquireLatestImage()
-        views.forEach { it.visibility = View.VISIBLE }
-        if (img == null) return done("Gagal menangkap layar, coba lagi")
+        val img = reader.acquireLatestImage()
+        val now = SystemClock.uptimeMillis()
+        if (img != null) {
+            held?.close()
+            held = img
+            track(img, now)
+        }
+        val frame = held
+        if (auto && dirty && !busy && frame != null && now - lastMove > 350) {
+            dirty = false
+            busy = true
+            val plane = frame.planes[0]
+            plane.buffer.rewind()
+            val full = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, frame.height, Bitmap.Config.ARGB_8888)
+            full.copyPixelsFromBuffer(plane.buffer)
+            val bmp = Bitmap.createBitmap(full, 0, 0, frame.width, frame.height)
+            ui.post { translate(bmp) }
+        }
+        frames.postDelayed(::tick, 33)
+    }
+
+    /** Perkirakan geser vertikal antar frame, abaikan area overlay kita sendiri. */
+    private fun track(img: Image, now: Long) {
         val plane = img.planes[0]
-        val full = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, img.height, Bitmap.Config.ARGB_8888)
-        full.copyPixelsFromBuffer(plane.buffer)
-        val bmp = Bitmap.createBitmap(full, 0, 0, img.width, img.height)
-        img.close()
-        action.text = "…"
+        val cols = img.width / 16
+        val rows = img.height / 2
+        val m = masks
+        val cur = IntArray(cols * rows) { i ->
+            val x = (i % cols) * 16 + 8
+            val y = (i / cols) * 2
+            if (m.any { it.contains(x, y) }) -1
+            else plane.buffer.get(y * plane.rowStride + x * plane.pixelStride + 1).toInt() and 0xFF
+        }
+        val old = previous
+        previous = cur
+        if (old == null || old.size != cur.size) return
+        val from = rows * 12 / 100
+        val to = rows * 88 / 100
+        fun cost(d: Int): Float {
+            var sum = 0
+            var n = 0
+            for (y in from until to step 3) {
+                val oy = y - d
+                if (oy < 0 || oy >= rows) continue
+                for (x in 0 until cols) {
+                    val a = cur[y * cols + x]
+                    val b = old[oy * cols + x]
+                    if (a >= 0 && b >= 0) { sum += abs(a - b); n++ }
+                }
+            }
+            return if (n < 200) 999f else sum.toFloat() / n
+        }
+        val still = cost(0)
+        if (still < 2f) return
+        lastMove = now
+        dirty = true
+        var best = 0
+        var low = still
+        for (d in -250..250) { val c = cost(d); if (c < low) { low = c; best = d } }
+        if (low < still * 0.6f) ui.post { shift(best * 2) }
+        else if (still > 30f) ui.post { clear() } // ganti halaman
+    }
+
+    private fun shift(dy: Int) {
+        scrolled += dy
+        val height = wm.maximumWindowMetrics.bounds.height()
+        patches.toList().forEach {
+            it.lp.y += dy
+            if (it.lp.y + it.lp.height < 0 || it.lp.y > height) {
+                wm.removeView(it.view)
+                patches.remove(it)
+            } else wm.updateViewLayout(it.view, it.lp)
+        }
+        updateMasks()
+    }
+
+    private fun updateMasks() {
+        masks = patches.map { Rect(it.lp.x, it.lp.y - 80, it.lp.x + it.lp.width, it.lp.y + it.lp.height + 80) }
+    }
+
+    private fun translate(bmp: Bitmap) {
+        val start = scrolled
         val romaji = getSharedPreferences("s", MODE_PRIVATE).getBoolean("romaji", false)
         val ready = if (romaji) Tasks.forResult<Void>(null) else translator.downloadModelIfNeeded()
         ready.onSuccessTask { ocr.process(InputImage.fromBitmap(bmp, 0)) }
-            .addOnSuccessListener { result ->
-                val jobs = readBubbles(result).map { b ->
-                    val bg = bmp.getPixel((b.box.left - 4).coerceIn(0, bmp.width - 1),
-                        (b.box.top - 4).coerceIn(0, bmp.height - 1))
-                    val out = if (romaji) Tasks.call(worker) { romanize(b.text) }
-                        else translator.translate(b.text)
-                    out.continueWith { Patch(b.box, it.result, bg) }
-                }
-                Tasks.whenAllSuccess<Patch>(jobs)
-                    .addOnSuccessListener {
-                        if (projection == null) return@addOnSuccessListener
-                        layer.show(it)
-                        done(if (it.isEmpty()) "Teks Jepang tidak ditemukan" else null)
+            .onSuccessTask { result ->
+                val moved = scrolled - start
+                val jobs = readBubbles(result).filter { b ->
+                    val now = Rect(b.box).apply { offset(0, moved) }
+                    b.box.top > 8 && b.box.bottom < bmp.height - 8 && patches.none {
+                        Rect.intersects(now, Rect(it.lp.x, it.lp.y, it.lp.x + it.lp.width, it.lp.y + it.lp.height))
                     }
-                    .addOnFailureListener { done("Gagal menerjemahkan") }
+                }.map { b ->
+                    val out = if (romaji) Tasks.call(worker) { romanize(b.text) } else translator.translate(b.text)
+                    out.continueWith { b.box to it.result }
+                }
+                Tasks.whenAllSuccess<Pair<Rect, String>>(jobs)
             }
-            .addOnFailureListener { done("Gagal. Periksa internet untuk unduhan model") }
+            .addOnSuccessListener { list ->
+                if (projection != null && auto) list.forEach { (box, text) -> place(bmp, box, text, scrolled - start) }
+            }
+            .addOnCompleteListener { busy = false }
     }
 
-    private fun done(msg: String?) {
-        busy = false
-        action.text = if (layer.patches.isEmpty()) "訳" else "↺"
-        msg?.let { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
+    private fun place(bmp: Bitmap, box: Rect, text: String, moved: Int) {
+        val e = redraw(bmp, box, text, resources.displayMetrics.density) ?: return
+        val v = ImageView(host)
+        v.setImageBitmap(e.image)
+        val lp = params(e.rect.width(), e.rect.height(), e.rect.left, e.rect.top + moved, false)
+        wm.addView(v, lp)
+        patches.add(Patch(v, lp))
+        updateMasks()
+    }
+
+    private fun clear() {
+        patches.forEach { wm.removeView(it.view) }
+        patches.clear()
+        updateMasks()
     }
 
     override fun onDestroy() {
-        views.forEach { wm.removeView(it) }
-        views.clear()
-        display?.release()
-        reader?.close()
-        projection?.let { projection = null; it.stop() }
+        val p = projection
+        projection = null
+        if (p != null) {
+            clear()
+            controls.forEach { wm.removeView(it) }
+            display?.release()
+            frames.post { held?.close(); reader.close(); thread.quitSafely() }
+            p.stop()
+        }
         worker.shutdown()
         ocr.close()
         translator.close()
     }
 
-    inner class Layer : View(this@OverlayService) {
-        var patches = emptyList<Patch>()
-            private set
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-        fun show(list: List<Patch>) { patches = list; invalidate() }
-
+    private inner class Border : View(host) {
+        private val paint = Paint().apply { style = Paint.Style.STROKE; color = Color.rgb(103, 80, 164) }
         override fun onDraw(c: Canvas) {
-            for (p in patches) {
-                // Lebarkan sedikit, karena balon Jepang sering sempit (teks vertikal)
-                val w = maxOf(p.box.width(), dp(72))
-                val area = RectF(p.box).apply { inset((p.box.width() - w) / 2f - dp(4), -dp(4).toFloat()) }
-                val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
-                tp.color = if (Color.luminance(p.bg) > 0.5f) Color.BLACK else Color.WHITE
-                var size = dp(16).toFloat()
-                var text: StaticLayout
-                do {
-                    tp.textSize = size
-                    text = StaticLayout.Builder.obtain(p.text, 0, p.text.length, tp, w)
-                        .setAlignment(Layout.Alignment.ALIGN_CENTER).build()
-                    size -= 1f
-                } while (text.height > area.height() && size > dp(9))
-                area.bottom = maxOf(area.bottom, area.top + text.height)
-                paint.style = Paint.Style.FILL
-                paint.color = p.bg
-                c.drawRoundRect(area, 12f, 12f, paint)
-                c.save()
-                c.translate(area.centerX() - w / 2f, area.centerY() - text.height / 2f)
-                text.draw(c)
-                c.restore()
-            }
-            paint.style = Paint.Style.STROKE
             paint.strokeWidth = dp(4).toFloat()
-            paint.color = Color.rgb(103, 80, 164)
             c.drawRect(dp(2).toFloat(), dp(2).toFloat(), width - dp(2).toFloat(), height - dp(2).toFloat(), paint)
         }
     }
