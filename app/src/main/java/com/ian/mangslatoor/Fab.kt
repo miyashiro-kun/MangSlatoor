@@ -80,16 +80,16 @@ class Fab(
     private fun tone(id: () -> Int, light: Long, night: Long) =
         if (dynamic) context.getColor(id()) else (if (dark) night else light).toInt()
 
-    // Gelap di tema terang, terang di tema gelap; aksen untuk status aktif
-    private val fillColor = tone({ if (dark) android.R.color.system_neutral1_100 else android.R.color.system_neutral1_900 }, 0xFF1D1B20, 0xFFE6E0E9)
-    private val onFill = tone({ if (dark) android.R.color.system_neutral1_900 else android.R.color.system_neutral1_50 }, 0xFFF3EDF7, 0xFF1D1B20)
-    private val accent = tone({ if (dark) android.R.color.system_accent1_700 else android.R.color.system_accent1_200 }, 0xFFD0BCFF, 0xFF4F378B)
+    // Selalu hitam dengan ikon putih; aksen terang untuk status aktif
+    private val fillColor = 0xFF000000.toInt()
+    private val onFill = 0xFFFFFFFF.toInt()
+    private val accent = if (dynamic) context.getColor(android.R.color.system_accent1_200) else 0xFFD0BCFF.toInt()
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor; style = Paint.Style.FILL }
     // Garis tepi tipis di sekeliling gabungan bentuk, supaya tetap kelihatan di atas halaman gelap
     private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = onFill
-        alpha = 110
+        color = 0xFFFFFFFF.toInt()
+        alpha = 90
         style = Paint.Style.FILL_AND_STROKE
         strokeWidth = dp(3f)
     }
@@ -121,6 +121,8 @@ class Fab(
     private var homeY = 0
     private var homeSize = 0
     private var attached = false
+    private var pivotX = -1f
+    private var pivotY = -1f
 
     private val overshoot = OvershootInterpolator(1.7f)
     private val decel = DecelerateInterpolator()
@@ -176,8 +178,8 @@ class Fab(
     /** Area layar yang sedang dipakai FAB (termasuk tombol aksi saat menu terbuka). */
     fun screenRect(): Rect {
         if (!expanded) return Rect(lp.x, lp.y, lp.x + lp.width, lp.y + lp.height)
-        val cx = lp.x + lp.width / 2f
-        val cy = lp.y + lp.height / 2f
+        val cx = lp.x + pivotX
+        val cy = lp.y + pivotY
         return Rect(
             (cx + extent.left).toInt(), (cy + extent.top).toInt(),
             ceil(cx + extent.right).toInt(), ceil(cy + extent.bottom).toInt()
@@ -271,8 +273,14 @@ class Fab(
         val cx = homeX + homeSize / 2
         val cy = homeY + homeSize / 2
         layoutArc()
-        val size = max(homeSize, (2 * (radius * 1.14f + rSat + dp(8f))).toInt())
-        resizeWindow(size, cx - size / 2, cy - size / 2)
+        val screen = wm.maximumWindowMetrics.bounds
+        val size = min(max(homeSize, (2 * (radius * 1.14f + rSat + dp(8f))).toInt()), min(screen.width(), screen.height()))
+        // Jendela tidak boleh keluar layar (sistem akan menggesernya); pusat FAB dihitung ulang di dalamnya
+        val wx = (cx - size / 2).coerceIn(0, max(0, screen.width() - size))
+        val wy = (cy - size / 2).coerceIn(0, max(0, screen.height() - size))
+        pivotX = (cx - wx).toFloat()
+        pivotY = (cy - wy).toFloat()
+        resizeWindow(size, wx, wy)
         expanded = true
         closing = false
         t = 0f
@@ -288,6 +296,7 @@ class Fab(
             expanded = false
             closing = false
             t = 0f
+            pivotX = -1f
             resizeWindow(homeSize, homeX, homeY)
             invalidate()
             onChanged()
@@ -420,8 +429,8 @@ class Fab(
     }
 
     override fun onDraw(c: Canvas) {
-        val mx = width / 2f
-        val my = height / 2f
+        val mx = if (pivotX >= 0f) pivotX else width / 2f
+        val my = if (pivotY >= 0f) pivotY else height / 2f
         pose(mx, my)
 
         // Lapis pertama: garis tepi. Lapis kedua: isi. Hasilnya garis tepi hanya di sisi luar gabungan bentuk.

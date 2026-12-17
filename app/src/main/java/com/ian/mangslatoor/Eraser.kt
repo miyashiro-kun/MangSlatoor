@@ -12,8 +12,12 @@ const val MIN_SCALE = 0.4f
 
 private fun lum(c: Int) = (Color.red(c) * 3 + Color.green(c) * 6 + Color.blue(c)) / 10
 
-/** Hapus teks asli di dalam balon. Terjemahan ditulis kemudian oleh [render]. */
-fun redraw(src: Bitmap, raw: Rect, density: Float): Erased? {
+/**
+ * Hapus teks asli di dalam balon. Terjemahan ditulis kemudian oleh [render].
+ * [siblings]: kotak huruf bagian lain dari balon bertingkat yang sama. Kalau ada, area tulis hanya
+ * dipetak sebesar kotak milik huruf ini (tidak menembus sudut atau garis balon, tidak menimpa saudaranya).
+ */
+fun redraw(src: Bitmap, raw: Rect, density: Float, siblings: List<Rect> = emptyList()): Erased? {
     val box = Rect(raw)
     if (!box.intersect(0, 0, src.width, src.height)) return null
     // Warna kertas = piksel terang yang umum di area teks
@@ -97,11 +101,39 @@ fun redraw(src: Bitmap, raw: Rect, density: Float): Erased? {
     for (y in 0 until h) { mark(y * w); mark(y * w + w - 1) }
     while (n > 0) around(stack[--n]) { mark(it) }
 
+    // Balon bertingkat: perbesar persegi dari kotak huruf sampai mentok garis balon atau kotak saudara
+    var cell: Rect? = null
+    if (!leaked && siblings.isNotEmpty()) {
+        val gap = max(4, min(inner.width(), inner.height()) / 8)
+        val blocked = siblings.map { Rect(it).apply { offset(-win.left, -win.top); inset(-gap, -gap) } }
+        fun free(r: Rect): Boolean {
+            if (r.left < 0 || r.top < 0 || r.right > w || r.bottom > h) return false
+            if (blocked.any { Rect.intersects(it, r) }) return false
+            for (y in r.top until r.bottom) for (x in r.left until r.right) if (outside[y * w + x]) return false
+            return true
+        }
+        val g = Rect(inner)
+        val step = 2
+        var moved = true
+        while (moved) {
+            moved = false
+            if (free(Rect(g.left - step, g.top, g.left, g.bottom))) { g.left -= step; moved = true }
+            if (free(Rect(g.right, g.top, g.right + step, g.bottom))) { g.right += step; moved = true }
+            if (free(Rect(g.left, g.top - step, g.right, g.top))) { g.top -= step; moved = true }
+            if (free(Rect(g.left, g.bottom, g.right, g.bottom + step))) { g.bottom += step; moved = true }
+        }
+        cell = g
+        bounds.set(g)
+        area.set(g)
+        area.inset(max(3, (g.width() * 0.08f).toInt()), max(3, (g.height() * 0.08f).toInt()))
+    }
+
     val out = IntArray(w * h)
     val fill = paper or (0xFF shl 24)
     for (y in 0 until h) for (x in 0 until w) {
         val i = y * w + x
-        val paint = if (leaked) area.contains(x, y)
+        val paint = if (cell != null) cell.contains(x, y)
+            else if (leaked) area.contains(x, y)
             else !outside[i] || (inner.contains(x, y) && x in left[y]..right[y] && y in top[x]..bottom[x])
         if (paint) out[i] = fill
     }

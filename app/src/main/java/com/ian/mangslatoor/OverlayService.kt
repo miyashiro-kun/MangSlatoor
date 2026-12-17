@@ -22,7 +22,8 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 class OverlayService : Service() {
-    private class Patch(val view: ImageView, val lp: WindowManager.LayoutParams, val e: Erased, val text: String, var scale: Float)
+    private class Patch(val view: ImageView, val lp: WindowManager.LayoutParams, val e: Erased, val text: String, var scale: Float, val vertical: Boolean)
+    private class Reading(val box: Rect, val text: String, val siblings: List<Rect>, val vertical: Boolean)
 
     private lateinit var host: A11y
     private lateinit var wm: WindowManager
@@ -245,12 +246,12 @@ class OverlayService : Service() {
                     }
                 }.map { b ->
                     val out: Task<String> = if (romaji) Tasks.call(worker) { romanize(b.text) } else translateText(b.text, mode, translator)
-                    out.continueWith { b.box to it.result }
+                    out.continueWith { Reading(b.box, it.result, b.siblings, b.vertical) }
                 }
-                Tasks.whenAllSuccess<Pair<Rect, String>>(jobs)
+                Tasks.whenAllSuccess<Reading>(jobs)
             }
             .addOnSuccessListener { list ->
-                if (projection != null && auto && gen == generation && mode == prefs.getString("mode", "id")) list.forEach { (box, text) -> place(bmp, box, text, scrolled - start) }
+                if (projection != null && auto && gen == generation && mode == prefs.getString("mode", "id")) list.forEach { place(bmp, it, scrolled - start) }
             }
             .addOnCompleteListener { busy = false; if (gen != generation || mode != prefs.getString("mode", "id")) dirty = true }
     }
@@ -300,16 +301,26 @@ class OverlayService : Service() {
 
     private fun patchRect(p: Patch) = Rect(p.lp.x, p.lp.y, p.lp.x + p.lp.width, p.lp.y + p.lp.height)
 
-    /** Panel tombol A- / A+ / Selesai, di bawah terjemahan yang dipilih (atau di atasnya kalau tidak muat). */
+    private val panelLabels = listOf("A\u2212", "A+", "\u2195 Vertikal", "\u2194 Horizontal", "Selesai")
+    private val panelWeights = listOf(1f, 1f, 2.1f, 2.4f, 1.8f)
+
+    /** Panel: A− / A+ / Vertikal / Horizontal / Selesai, di bawah terjemahan yang dipilih (atau di atasnya kalau tidak muat). */
     private fun panelRect(p: Patch): Rect {
         val s = wm.maximumWindowMetrics.bounds
-        val w = dp(192)
+        val w = minOf(dp(340), s.width() - dp(16))
         val h = dp(44)
         val left = (p.lp.x + p.lp.width / 2 - w / 2).coerceIn(dp(8), maxOf(dp(8), s.width() - w - dp(8)))
         var top = p.lp.y + p.lp.height + dp(10)
         if (top + h > s.height() - dp(24)) top = p.lp.y - h - dp(10)
         top = top.coerceIn(dp(8), maxOf(dp(8), s.height() - h - dp(8)))
         return Rect(left, top, left + w, top + h)
+    }
+
+    /** Batas kiri tiap sel panel (indeks terakhir = tepi kanan). */
+    private fun panelEdges(r: Rect): List<Float> {
+        val total = panelWeights.sum()
+        var x = r.left.toFloat()
+        return listOf(x) + panelWeights.map { x += r.width() * it / total; x }
     }
 
     /** Ubah ukuran huruf terjemahan yang dipilih. Tetap di dalam balon: paling besar = ukuran yang masih muat. */
@@ -328,9 +339,12 @@ class OverlayService : Service() {
         if (sel != null) {
             val r = panelRect(sel)
             if (r.contains(x.toInt(), y.toInt())) {
-                when (((x - r.left) * 3 / r.width()).toInt()) {
+                val edges = panelEdges(r)
+                when (edges.indexOfLast { it <= x }.coerceIn(0, panelLabels.size - 1)) {
                     0 -> resize(0.9f)
                     1 -> resize(1.1f)
+                    2 -> reread(true)
+                    3 -> reread(false)
                     else -> select(null)
                 }
                 return
@@ -358,21 +372,18 @@ class OverlayService : Service() {
         select(best)
     }
 
-    /** Garis: arah garis = arah baca. Terjemahan lama di bawahnya dihapus lalu dibaca ulang. */
-    private fun orientation(dx: Float, dy: Float, box: RectF) {
-        val area = Rect(box.left.toInt(), box.top.toInt(), box.right.toInt(), box.bottom.toInt())
-            .apply { inset(-dp(16), -dp(16)) }
-        hints.add(Hint(area, dy > dx))
+    /** Baca ulang terjemahan yang dipilih dengan arah tulisan yang dipaksa (vertikal = kolom, horizontal = baris). */
+    private fun reread(vertical: Boolean) {
+        val p = selected ?: return
+        hints.add(Hint(Rect(patchRect(p)), vertical))
         generation++
-        patches.toList().forEach {
-            if (Rect.intersects(area, patchRect(it))) {
-                wm.removeView(it.view)
-                patches.remove(it)
-                if (selected === it) selected = null
-            }
-        }
+        wm.removeView(p.view)
+        patches.remove(p)
+        selected = null
+        lastMove = SystemClock.uptimeMillis()
         updateMasks()
         dirty = true
+        layer?.invalidate()
     }
 
     private fun onPenUp(sx: Float, sy: Float, ex: Float, ey: Float, len: Float, box: RectF, geo: Path) {
@@ -381,20 +392,19 @@ class OverlayService : Service() {
         val closed = len > dp(80) && minOf(box.width(), box.height()) > dp(28) && hypot(dx, dy) < len * 0.3f
         when {
             closed -> { geo.close(); lasso(geo) }
-            maxOf(dx, dy) >= dp(24) -> orientation(dx, dy, box)
             len < dp(16) -> tap(ex, ey)
         }
     }
 
-    private fun place(bmp: Bitmap, box: Rect, text: String, moved: Int) {
+    private fun place(bmp: Bitmap, r: Reading, moved: Int) {
         val d = resources.displayMetrics.density
-        val e = redraw(bmp, box, d) ?: return
-        val scale = scales[text] ?: 1f
+        val e = redraw(bmp, r.box, d, r.siblings) ?: return
+        val scale = scales[r.text] ?: 1f
         val v = ImageView(host)
-        v.setImageBitmap(render(e, text, scale, d))
+        v.setImageBitmap(render(e, r.text, scale, d))
         val lp = params(e.rect.width(), e.rect.height(), e.rect.left, e.rect.top + moved, false)
         wm.addView(v, lp)
-        patches.add(Patch(v, lp, e, text, scale))
+        patches.add(Patch(v, lp, e, r.text, scale, r.vertical))
         updateMasks()
     }
 
@@ -448,9 +458,10 @@ class OverlayService : Service() {
             pathEffect = DashPathEffect(floatArrayOf(dp(8).toFloat(), dp(6).toFloat()), 0f)
         }
         private val panel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 32, 33, 36) }
+        private val active = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(70, 255, 193, 7) }
         private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = dp(15).toFloat()
+            textSize = dp(13).toFloat()
             textAlign = Paint.Align.CENTER
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
@@ -464,9 +475,13 @@ class OverlayService : Service() {
             c.drawRect(RectF(patchRect(p)), frame)
             val r = panelRect(p)
             c.drawRoundRect(RectF(r), dp(22).toFloat(), dp(22).toFloat(), panel)
-            val cell = r.width() / 3f
+            val edges = panelEdges(r)
             val y = r.exactCenterY() - (label.descent() + label.ascent()) / 2
-            listOf("A\u2212", "A+", "Selesai").forEachIndexed { i, t -> c.drawText(t, r.left + cell * (i + 0.5f), y, label) }
+            // Sorot arah baca yang sedang dipakai
+            val on = if (p.vertical) 2 else 3
+            c.drawRoundRect(RectF(edges[on] + dp(3), r.top + dp(4).toFloat(), edges[on + 1] - dp(3), r.bottom - dp(4).toFloat()),
+                dp(18).toFloat(), dp(18).toFloat(), active)
+            panelLabels.forEachIndexed { i, t -> c.drawText(t, (edges[i] + edges[i + 1]) / 2, y, label) }
         }
 
         override fun onTouchEvent(e: MotionEvent): Boolean {

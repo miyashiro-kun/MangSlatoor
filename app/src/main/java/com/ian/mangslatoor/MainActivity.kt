@@ -80,9 +80,9 @@ class MainActivity : ComponentActivity() {
                         }
                         Text("Terjemahan memakai Google Translate (butuh internet). Kalau gagal, otomatis pakai model offline.",
                             style = MaterialTheme.typography.bodyMedium)
-                        Text("Ketuk FAB, lalu pilih tombol garis = mode gambar (scroll terkunci selama aktif, garis tepi jadi oranye). " +
-                            "Garis searah tulisan: mendatar (\u2192) dibaca per baris, menurun (\u2193) dibaca per kolom. " +
-                            "Lingkari atau ketuk satu terjemahan untuk memilihnya, lalu cubit dua jari atau pakai A\u2212 / A+ untuk ukuran teks.",
+                        Text("Ketuk FAB, lalu pilih tombol pensil = mode pilih (scroll terkunci selama aktif, garis tepi jadi oranye). " +
+                            "Lingkari atau ketuk satu terjemahan untuk memilihnya. Lalu atur ukuran teks dengan cubit dua jari atau A\u2212 / A+, " +
+                            "dan paksa arah baca ulang dengan Vertikal (kolom) atau Horizontal (baris).",
                             style = MaterialTheme.typography.bodyMedium)
                         Text("Sudut layar: ${radius.toInt()} dp", style = MaterialTheme.typography.titleMedium)
                         Text("Geser sampai garis tepi pas dengan lengkungan layar HP.")
