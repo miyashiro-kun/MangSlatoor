@@ -24,6 +24,6 @@ jobs:
         run: gradle :app:assembleRelease --no-daemon
       - uses: actions/upload-artifact@v6
         with:
-          name: manga-translator-release
+          name: mangslatoor-release
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
