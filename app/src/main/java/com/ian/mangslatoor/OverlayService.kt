@@ -188,7 +188,14 @@ class OverlayService : Service() {
         updateMasks()
     }
 
+    private fun pillRect() = Rect(pillLp.x, pillLp.y, pillLp.x + pill.width, pillLp.y + pill.height)
+
     private fun updateMasks() {
+        // Balon tidak boleh menutupi pill
+        patches.forEach {
+            val r = Rect(it.lp.x, it.lp.y, it.lp.x + it.lp.width, it.lp.y + it.lp.height)
+            it.view.visibility = if (Rect.intersects(r, pillRect())) View.INVISIBLE else View.VISIBLE
+        }
         masks = patches.map { Rect(it.lp.x, it.lp.y - 80, it.lp.x + it.lp.width, it.lp.y + it.lp.height + 80) } +
             Rect(pillLp.x, pillLp.y, pillLp.x + pill.width, pillLp.y + pill.height)
     }
@@ -209,7 +216,7 @@ class OverlayService : Service() {
                 val moved = scrolled - start
                 val jobs = readBubbles(result).filter { b ->
                     val now = Rect(b.box).apply { offset(0, moved) }
-                    b.box.top > 8 && b.box.bottom < bmp.height - 8 && patches.none {
+                    b.box.top > 8 && !Rect.intersects(b.box, pillRect()) && !Rect.intersects(now, pillRect()) && b.box.bottom < bmp.height - 8 && patches.none {
                         Rect.intersects(now, Rect(it.lp.x, it.lp.y, it.lp.x + it.lp.width, it.lp.y + it.lp.height))
                     }
                 }.map { b ->
