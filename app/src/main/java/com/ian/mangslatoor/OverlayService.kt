@@ -11,7 +11,6 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.view.*
-import android.widget.Button
 import android.widget.ImageView
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.nl.translate.*
@@ -30,9 +29,9 @@ class OverlayService : Service() {
     private lateinit var frames: Handler
     private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val ocr = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-    private val translator = Translation.getClient(
-        TranslatorOptions.Builder().setSourceLanguage(TranslateLanguage.JAPANESE)
-            .setTargetLanguage(TranslateLanguage.INDONESIAN).build())
+    private val translators = mutableMapOf<String, Translator>()
+    private lateinit var pill: Pill
+    private lateinit var pillLp: WindowManager.LayoutParams
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
     private lateinit var reader: ImageReader
@@ -72,15 +71,20 @@ class OverlayService : Service() {
             0, reader.surface, null, null)
 
         add(Border(), params(-1, -1, 0, 0, false))
-        add(Button(host).apply { text = "✕"; setOnClickListener { stopSelf() } },
-            params(dp(48), dp(48), s.width() - dp(52), dp(36), true))
-        val toggle = Button(host).apply { text = "⏸" }
-        toggle.setOnClickListener {
-            auto = !auto
-            toggle.text = if (auto) "⏸" else "▶"
-            if (auto) dirty = true else clear()
-        }
-        add(toggle, params(dp(56), dp(56), s.width() - dp(60), s.height() - dp(160), true))
+        val prefs = getSharedPreferences("s", MODE_PRIVATE)
+        pillLp = params(-2, -2, dp(16), s.height() - dp(160), true)
+        pill = Pill(host, prefs.getString("mode", "id")!!,
+            onMode = { prefs.edit().putString("mode", it).apply(); clear(); dirty = true },
+            onPause = { auto = !auto; if (auto) dirty = true else clear(); auto },
+            onClose = { stopSelf() },
+            onDrag = { dx, dy ->
+                pillLp.x = (pillLp.x + dx).coerceIn(0, maxOf(0, s.width() - pill.width))
+                pillLp.y = (pillLp.y + dy).coerceIn(0, maxOf(0, s.height() - pill.height))
+                wm.updateViewLayout(pill, pillLp)
+                updateMasks()
+            })
+        add(pill, pillLp)
+        pill.post { updateMasks() }
         thread.start()
         frames = Handler(thread.looper)
         frames.post(::tick)
@@ -185,12 +189,20 @@ class OverlayService : Service() {
     }
 
     private fun updateMasks() {
-        masks = patches.map { Rect(it.lp.x, it.lp.y - 80, it.lp.x + it.lp.width, it.lp.y + it.lp.height + 80) }
+        masks = patches.map { Rect(it.lp.x, it.lp.y - 80, it.lp.x + it.lp.width, it.lp.y + it.lp.height + 80) } +
+            Rect(pillLp.x, pillLp.y, pillLp.x + pill.width, pillLp.y + pill.height)
     }
 
     private fun translate(bmp: Bitmap) {
         val start = scrolled
-        val romaji = getSharedPreferences("s", MODE_PRIVATE).getBoolean("romaji", false)
+        val prefs = getSharedPreferences("s", MODE_PRIVATE)
+        val mode = prefs.getString("mode", "id")!!
+        val romaji = mode == "romaji"
+        val translator = translators.getOrPut(mode) {
+            Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(TranslateLanguage.JAPANESE)
+                .setTargetLanguage(if (mode == "en") TranslateLanguage.ENGLISH else TranslateLanguage.INDONESIAN)
+                .build())
+        }
         val ready = if (romaji) Tasks.forResult<Void>(null) else translator.downloadModelIfNeeded()
         ready.onSuccessTask { ocr.process(InputImage.fromBitmap(bmp, 0)) }
             .onSuccessTask { result ->
@@ -207,9 +219,9 @@ class OverlayService : Service() {
                 Tasks.whenAllSuccess<Pair<Rect, String>>(jobs)
             }
             .addOnSuccessListener { list ->
-                if (projection != null && auto) list.forEach { (box, text) -> place(bmp, box, text, scrolled - start) }
+                if (projection != null && auto && mode == prefs.getString("mode", "id")) list.forEach { (box, text) -> place(bmp, box, text, scrolled - start) }
             }
-            .addOnCompleteListener { busy = false }
+            .addOnCompleteListener { busy = false; if (mode != prefs.getString("mode", "id")) dirty = true }
     }
 
     private fun place(bmp: Bitmap, box: Rect, text: String, moved: Int) {
@@ -240,14 +252,17 @@ class OverlayService : Service() {
         }
         worker.shutdown()
         ocr.close()
-        translator.close()
+        translators.values.forEach { it.close() }
     }
 
     private inner class Border : View(host) {
         private val paint = Paint().apply { style = Paint.Style.STROKE; color = Color.rgb(103, 80, 164) }
         override fun onDraw(c: Canvas) {
             paint.strokeWidth = dp(4).toFloat()
-            c.drawRect(dp(2).toFloat(), dp(2).toFloat(), width - dp(2).toFloat(), height - dp(2).toFloat(), paint)
+            paint.isAntiAlias = true
+            val i = dp(2).toFloat()
+            val r = maxOf(0f, cornerRadius(host) * resources.displayMetrics.density - i)
+            c.drawRoundRect(i, i, width - i, height - i, r, r, paint)
         }
     }
 }

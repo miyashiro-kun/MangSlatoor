@@ -8,6 +8,12 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.geometry.*
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -43,6 +49,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= 33) notif.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         setContent {
             val c = LocalContext.current
@@ -52,27 +59,42 @@ class MainActivity : ComponentActivity() {
             } else if (dark) darkColorScheme() else lightColorScheme()
             MaterialTheme(colors) {
                 Surface(Modifier.fillMaxSize()) {
-                    Column(Modifier.safeDrawingPadding().padding(24.dp), Arrangement.spacedBy(16.dp)) {
+                    var radius by remember { mutableFloatStateOf(cornerRadius(c)) }
+                    val border = MaterialTheme.colorScheme.primary
+                    Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),
+                        Arrangement.spacedBy(16.dp)) {
                         Text("Manga Translator", style = MaterialTheme.typography.headlineMedium)
                         val prefs = c.getSharedPreferences("s", MODE_PRIVATE)
-                        var romaji by remember { mutableStateOf(prefs.getBoolean("romaji", false)) }
+                        var mode by remember { mutableStateOf(prefs.getString("mode", "id")) }
                         Card(Modifier.fillMaxWidth()) {
-                            listOf(false to "Terjemahkan ke Indonesia", true to "Romanisasi (romaji)")
+                            listOf("id" to "Terjemahkan ke Indonesia", "en" to "Terjemahkan ke Inggris", "romaji" to "Romanisasi (romaji)")
                                 .forEach { (value, label) ->
                                     ListItem(
-                                        modifier = Modifier.selectable(romaji == value) {
-                                            romaji = value
-                                            prefs.edit().putBoolean("romaji", value).apply()
+                                        modifier = Modifier.selectable(mode == value) {
+                                            mode = value
+                                            prefs.edit().putString("mode", value).apply()
                                         },
                                         headlineContent = { Text(label) },
-                                        leadingContent = { RadioButton(romaji == value, null) })
+                                        leadingContent = { RadioButton(mode == value, null) })
                                 }
                         }
+                        Text("Sudut layar: ${radius.toInt()} dp", style = MaterialTheme.typography.titleMedium)
+                        Text("Geser sampai garis tepi pas dengan lengkungan layar HP.")
+                        Slider(radius, {
+                            radius = it
+                            c.getSharedPreferences("s", MODE_PRIVATE).edit().putFloat("radius", it).apply()
+                        }, valueRange = 0f..64f)
                         Button(::start, Modifier.fillMaxWidth()) { Text("Mulai baca") }
                         OutlinedButton(
                             { stopService(Intent(c, OverlayService::class.java)) },
                             Modifier.fillMaxWidth()
                         ) { Text("Hentikan") }
+                    }
+                    Canvas(Modifier.fillMaxSize()) {
+                        val w = 4.dp.toPx()
+                        val r = maxOf(0f, radius.dp.toPx() - w / 2)
+                        drawRoundRect(border, Offset(w / 2, w / 2), Size(size.width - w, size.height - w),
+                            CornerRadius(r), Stroke(w))
                     }
                 }
             }
