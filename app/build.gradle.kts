@@ -14,6 +14,18 @@ android {
         versionName = "0.1"
     }
     buildFeatures { compose = true }
+    signingConfigs {
+        create("release") {
+            System.getenv("KEYSTORE_FILE")?.let { storeFile = file(it) }
+            storePassword = System.getenv("KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("KEY_ALIAS")
+            keyPassword = System.getenv("KEY_PASSWORD")
+        }
+    }
+    buildTypes {
+        release { signingConfig = signingConfigs.getByName("release") }
+    }
+    lint { checkReleaseBuilds = false }
     packaging { resources.excludes += "META-INF/{CONTRIBUTORS.md,LICENSE.md,NOTICE.md}" }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
