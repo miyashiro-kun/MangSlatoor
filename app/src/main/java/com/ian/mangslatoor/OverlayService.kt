@@ -35,6 +35,7 @@ class OverlayService : Service() {
     private lateinit var layer: Layer
     private lateinit var action: Button
     private var busy = false
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     override fun onBind(i: Intent?) = null
 
@@ -105,13 +106,16 @@ class OverlayService : Service() {
         val bmp = Bitmap.createBitmap(full, 0, 0, img.width, img.height)
         img.close()
         action.text = "…"
-        translator.downloadModelIfNeeded().onSuccessTask { ocr.process(InputImage.fromBitmap(bmp, 0)) }
+        val romaji = getSharedPreferences("s", MODE_PRIVATE).getBoolean("romaji", false)
+        val ready = if (romaji) Tasks.forResult<Void>(null) else translator.downloadModelIfNeeded()
+        ready.onSuccessTask { ocr.process(InputImage.fromBitmap(bmp, 0)) }
             .addOnSuccessListener { result ->
-                val jobs = result.textBlocks.mapNotNull { b ->
-                    val box = b.boundingBox ?: return@mapNotNull null
-                    val bg = bmp.getPixel((box.left - 4).coerceIn(0, bmp.width - 1),
-                        (box.top - 4).coerceIn(0, bmp.height - 1))
-                    translator.translate(b.text.replace("\n", "")).continueWith { Patch(box, it.result, bg) }
+                val jobs = readBubbles(result).map { b ->
+                    val bg = bmp.getPixel((b.box.left - 4).coerceIn(0, bmp.width - 1),
+                        (b.box.top - 4).coerceIn(0, bmp.height - 1))
+                    val out = if (romaji) Tasks.call(worker) { romanize(b.text) }
+                        else translator.translate(b.text)
+                    out.continueWith { Patch(b.box, it.result, bg) }
                 }
                 Tasks.whenAllSuccess<Patch>(jobs)
                     .addOnSuccessListener {
@@ -136,6 +140,7 @@ class OverlayService : Service() {
         display?.release()
         reader?.close()
         projection?.let { projection = null; it.stop() }
+        worker.shutdown()
         ocr.close()
         translator.close()
     }

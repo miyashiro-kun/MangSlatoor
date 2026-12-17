@@ -14,6 +14,7 @@ android {
         versionName = "0.1"
     }
     buildFeatures { compose = true }
+    packaging { resources.excludes += "META-INF/{CONTRIBUTORS.md,LICENSE.md,NOTICE.md}" }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -21,6 +22,7 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
+    implementation("com.atilika.kuromoji:kuromoji-ipadic:0.9.0")
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.9.3")

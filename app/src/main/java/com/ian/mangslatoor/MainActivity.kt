@@ -13,6 +13,8 @@ import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -53,10 +55,19 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     Column(Modifier.safeDrawingPadding().padding(24.dp), Arrangement.spacedBy(16.dp)) {
                         Text("Manga Translator", style = MaterialTheme.typography.headlineMedium)
+                        val prefs = c.getSharedPreferences("s", MODE_PRIVATE)
+                        var romaji by remember { mutableStateOf(prefs.getBoolean("romaji", false)) }
                         Card(Modifier.fillMaxWidth()) {
-                            ListItem(
-                                headlineContent = { Text("Jepang ke Indonesia") },
-                                supportingContent = { Text("Model diunduh saat pertama dipakai") })
+                            listOf(false to "Terjemahkan ke Indonesia", true to "Romanisasi (romaji)")
+                                .forEach { (value, label) ->
+                                    ListItem(
+                                        modifier = Modifier.selectable(romaji == value) {
+                                            romaji = value
+                                            prefs.edit().putBoolean("romaji", value).apply()
+                                        },
+                                        headlineContent = { Text(label) },
+                                        leadingContent = { RadioButton(romaji == value, null) })
+                                }
                         }
                         Button(::start, Modifier.fillMaxWidth()) { Text("Mulai baca") }
                         OutlinedButton(
